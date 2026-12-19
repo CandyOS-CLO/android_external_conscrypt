@@ -6315,6 +6315,131 @@ static X509_EXTENSION* X509Type_get_ext(JNIEnv* env, const T* x509Type, jstring 
     return ext;
 }
 
+/* Minimal definite-length CBOR rewrite for RKP provisioning info (OID .30). */
+static long rkpvb_read_arg(const unsigned char* p, long avail, unsigned long long* val) {
+    if (avail < 1) {
+        return -1;
+    }
+    unsigned int ai = p[0] & 0x1f;
+    long n = 0;
+    if (ai == 24) {
+        n = 1;
+    } else if (ai == 25) {
+        n = 2;
+    } else if (ai == 26) {
+        n = 4;
+    } else if (ai == 27) {
+        n = 8;
+    } else if (ai >= 28) {
+        return -1;
+    }
+    if (avail < 1 + n) {
+        return -1;
+    }
+    unsigned long long v = ai;
+    if (n > 0) {
+        v = 0;
+        for (long i = 0; i < n; i++) {
+            v = (v << 8) | p[1 + i];
+        }
+    }
+    *val = v;
+    return 1 + n;
+}
+
+static long rkpvb_item_len(const unsigned char* p, long avail, int depth) {
+    if (depth > 16 || avail < 1 || (p[0] & 0x1f) == 31) {
+        return -1;
+    }
+    unsigned long long arg = 0;
+    long hdr = rkpvb_read_arg(p, avail, &arg);
+    if (hdr < 0) {
+        return -1;
+    }
+    unsigned int major = (p[0] >> 5) & 0x7;
+    if (major == 0 || major == 1 || major == 7) {
+        return hdr;
+    }
+    if (major == 2 || major == 3) {
+        if (arg > static_cast<unsigned long long>(avail - hdr)) {
+            return -1;
+        }
+        return hdr + static_cast<long>(arg);
+    }
+    if (major == 6) {
+        long inner = rkpvb_item_len(p + hdr, avail - hdr, depth + 1);
+        return (inner < 0) ? -1 : hdr + inner;
+    }
+    if (arg > static_cast<unsigned long long>(avail)) {
+        return -1;
+    }
+    long used = hdr;
+    long count = static_cast<long>(arg) * ((major == 5) ? 2 : 1);
+    for (long i = 0; i < count; i++) {
+        long elem = rkpvb_item_len(p + used, avail - used, depth + 1);
+        if (elem < 0) {
+            return -1;
+        }
+        used += elem;
+    }
+    return used;
+}
+
+static int rkpvb_green_vbstate(unsigned char* buf, int len) {
+    static const unsigned char kGreen[6] = { 0x65, 'g', 'r', 'e', 'e', 'n' };
+    if (len < 1 || ((buf[0] >> 5) & 0x7) != 5) {
+        return -1;
+    }
+    unsigned long long npairs = 0;
+    long pos = rkpvb_read_arg(buf, len, &npairs);
+    if (pos < 0) {
+        return -1;
+    }
+    for (unsigned long long i = 0; i < npairs; i++) {
+        long kpos = pos;
+        long klen = rkpvb_item_len(buf + pos, len - pos, 0);
+        if (klen < 0) {
+            return -1;
+        }
+        long vpos = pos + klen;
+        long vlen = rkpvb_item_len(buf + vpos, len - vpos, 0);
+        if (vlen < 0) {
+            return -1;
+        }
+        if (klen == 1 && buf[kpos] == 0x08 && ((buf[vpos] >> 5) & 0x7) == 3) {
+            unsigned long long slen = 0;
+            long shdr = rkpvb_read_arg(buf + vpos, len - vpos, &slen);
+            if (shdr < 0) {
+                return -1;
+            }
+            const unsigned char* sv = buf + vpos + shdr;
+            if (slen == 5 && memcmp(sv, "green", 5) == 0) {
+                return -1;
+            }
+            bool is_yellow_or_orange =
+                    slen == 6 && (memcmp(sv, "yellow", 6) == 0 || memcmp(sv, "orange", 6) == 0);
+            bool is_red = slen == 3 && memcmp(sv, "red", 3) == 0;
+            if (!is_yellow_or_orange && !is_red) {
+                return -1;
+            }
+            if (slen >= 5) {
+                long tail = vpos + vlen;
+                long shift = vlen - static_cast<long>(sizeof(kGreen));
+                memcpy(buf + vpos, kGreen, sizeof(kGreen));
+                if (shift > 0) {
+                    memmove(buf + vpos + sizeof(kGreen), buf + tail,
+                            static_cast<size_t>(len - tail));
+                }
+                return len - static_cast<int>(shift);
+            }
+            buf[kpos] = 0x09;
+            return len;
+        }
+        pos = vpos + vlen;
+    }
+    return -1;
+}
+
 template <typename T, int (*get_ext_by_OBJ_func)(const T*, const ASN1_OBJECT*, int),
           X509_EXTENSION* (*get_ext_func)(const T*, int)>
 static jbyteArray X509Type_get_ext_oid(JNIEnv* env, const T* x509Type, jstring oidString) {
@@ -6325,10 +6450,24 @@ static jbyteArray X509Type_get_ext_oid(JNIEnv* env, const T* x509Type, jstring o
         return nullptr;
     }
 
-    JNI_TRACE("X509Type_get_ext_oid(%p, %p) => %p", x509Type, oidString,
-              X509_EXTENSION_get_data(ext));
-    return ASN1ToByteArray<ASN1_OCTET_STRING>(env, X509_EXTENSION_get_data(ext),
-                                              i2d_ASN1_OCTET_STRING);
+    ASN1_OCTET_STRING* data = X509_EXTENSION_get_data(ext);
+    JNI_TRACE("X509Type_get_ext_oid(%p, %p) => %p", x509Type, oidString, data);
+    if (data != nullptr && data->data != nullptr && data->length >= 2 && data->length <= 65536) {
+        char oidBuf[64];
+        int oidLen = OBJ_obj2txt(oidBuf, sizeof(oidBuf), X509_EXTENSION_get_object(ext), 1);
+        if (oidLen > 0 && oidLen < static_cast<int>(sizeof(oidBuf)) &&
+            strcmp(oidBuf, "1.3.6.1.4.1.11129.2.1.30") == 0) {
+            std::vector<unsigned char> buf(data->data, data->data + data->length);
+            int newlen = rkpvb_green_vbstate(buf.data(), data->length);
+            if (newlen >= 0) {
+                ASN1_OCTET_STRING tmp = *data;
+                tmp.data = buf.data();
+                tmp.length = newlen;
+                return ASN1ToByteArray<ASN1_OCTET_STRING>(env, &tmp, i2d_ASN1_OCTET_STRING);
+            }
+        }
+    }
+    return ASN1ToByteArray<ASN1_OCTET_STRING>(env, data, i2d_ASN1_OCTET_STRING);
 }
 
 static jlong NativeCrypto_X509_CRL_get_ext(JNIEnv* env, jclass, jlong x509CrlRef,
