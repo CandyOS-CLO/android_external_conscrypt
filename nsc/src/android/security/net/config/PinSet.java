@@ -21,6 +21,7 @@ import android.util.ArraySet;
 
 import java.util.Collections;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Hide
 public final class PinSet {
@@ -28,6 +29,7 @@ public final class PinSet {
             new PinSet(Collections.<Pin>emptySet(), Long.MAX_VALUE);
     public final long expirationTime;
     public final Set<Pin> pins;
+    private final Set<String> algorithms;
 
     public PinSet(Set<Pin> pins, long expirationTime) {
         if (pins == null) {
@@ -35,14 +37,13 @@ public final class PinSet {
         }
         this.pins = pins;
         this.expirationTime = expirationTime;
+        this.algorithms =
+                pins.stream()
+                        .map(pin -> pin.digestAlgorithm)
+                        .collect(Collectors.toCollection(ArraySet::new));
     }
 
     Set<String> getPinAlgorithms() {
-        // TODO: Cache this.
-        Set<String> algorithms = new ArraySet<String>();
-        for (Pin pin : pins) {
-            algorithms.add(pin.digestAlgorithm);
-        }
         return algorithms;
     }
 }
